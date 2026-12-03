@@ -1,5 +1,7 @@
 """Integration tests for ScenarioExecutor."""
 
+import json
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -7,6 +9,7 @@ import pytest
 from testforge.executor import ScenarioExecutor
 from testforge.scenarios import load_scenario
 from testforge.telegram import MockTelegramBot
+from testforge.reporting import RunStore
 
 
 class TestScenarioExecutor:
@@ -178,6 +181,250 @@ class TestScenarioExecutor:
         assert result.passed is False
         assert result.steps_failed == 1
         assert "Expected response to contain" in result.error
+
+    @pytest.mark.asyncio
+    async def test_run_store_journals_telegram_actions_without_logging_payloads(self, tmp_path):
+        from testforge.scenarios import ActionType, ExpectCondition, Scenario, Step
+
+        scenario = Scenario(
+            id="journal_test",
+            description="Journal Telegram mock activity",
+            steps=[
+                Step(
+                    action=ActionType.SEND_MESSAGE,
+                    text="/start",
+                    expect=ExpectCondition(contains="not-in-the-reply"),
+                )
+            ],
+        )
+        store = RunStore(tmp_path / "runs")
+        result, run_dir = await store.run_scenario(
+            ScenarioExecutor(bot=MockTelegramBot()), scenario
+        )
+
+        rows = [
+            json.loads(line)
+            for line in (run_dir / "agent-actions.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        starts = [row for row in rows if row["status"] == "started"]
+        terminals = [row for row in rows if row["status"] not in ("started", "running")]
+        assert result.passed is False
+        assert result.trace is not None
+        assert (run_dir / "trace.json").is_file()
+        assert (run_dir / "cost.json").is_file()
+        assert [row["sequence"] for row in rows] == list(range(1, len(rows) + 1))
+        assert starts[0]["action_type"] == "run"
+        assert starts[0]["target_type"] == "telegram"
+        assert any(row["action_type"] == "send_message" and row["status"] == "passed" for row in terminals)
+        assert any(
+            row["action_type"] == "validate_response"
+            and row["status"] == "failed"
+            and row["error_code"] == "VALIDATION_FAILED"
+            for row in terminals
+        )
+        journal_text = (run_dir / "agent-actions.jsonl").read_text(encoding="utf-8")
+        assert "/start" not in journal_text
+        assert "not-in-the-reply" not in journal_text
+
+    @pytest.mark.asyncio
+    async def test_successful_run_journals_one_based_step_and_legacy_artifacts(self, tmp_path, capsys):
+        from testforge.scenarios import ActionType, ExpectCondition, Scenario, Step
+
+        scenario = Scenario(
+            id="journal_success",
+            description="Journal a successful synthetic Telegram exchange",
+            steps=[
+                Step(
+                    action=ActionType.SEND_MESSAGE,
+                    text="/start",
+                    expect=ExpectCondition(contains="Этот бот"),
+                )
+            ],
+        )
+        store = RunStore(tmp_path / "runs")
+        result, run_dir = await store.run_scenario(
+            ScenarioExecutor(bot=MockTelegramBot()), scenario
+        )
+        rows = [
+            json.loads(line)
+            for line in (run_dir / "agent-actions.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+
+        assert result.passed is True
+        assert json.loads((run_dir / "trace.json").read_text(encoding="utf-8"))["passed"] is True
+        assert json.loads((run_dir / "cost.json").read_text(encoding="utf-8"))["scenario_id"] == scenario.id
+        assert [row["sequence"] for row in rows] == list(range(1, len(rows) + 1))
+        assert rows[0]["action_type"] == "run"
+        assert rows[0]["run_id"] == run_dir.name
+        assert next(row for row in rows if row["action_type"] == "send_message")["step"] == 1
+        action_types = [row["action_type"] for row in rows]
+        assert action_types.index("send_message") < action_types.index("wait_response")
+        assert action_types.index("wait_response") < action_types.index("validate_response")
+        output = capsys.readouterr().out
+        assert "Trace:" in output
+        assert "Actions:" in output
+
+    @pytest.mark.asyncio
+    async def test_scenario_timeout_closes_run_and_inflight_actions(self, tmp_path):
+        from testforge.scenarios import ActionType, Scenario, Step
+
+        class HangingBot(MockTelegramBot):
+            async def send_message(self, text):
+                await asyncio.Event().wait()
+
+        scenario = Scenario(
+            id="journal_timeout",
+            description="Timeout a synthetic send",
+            timeout_sec=1,
+            steps=[Step(action=ActionType.SEND_MESSAGE, text="safe-test-payload")],
+        )
+        result, run_dir = await RunStore(tmp_path / "runs").run_scenario(
+            ScenarioExecutor(bot=HangingBot()), scenario
+        )
+        rows = [
+            json.loads(line)
+            for line in (run_dir / "agent-actions.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+
+        assert result.passed is False
+        assert rows[-1]["action_type"] == "run"
+        assert rows[-1]["status"] == "timeout"
+        assert rows[-1]["error_code"] == "SCENARIO_TIMEOUT"
+        assert any(row["action_type"] == "send_message" and row["status"] == "cancelled" for row in rows)
+        assert any(row["action_type"] == "scenario_step" and row["status"] == "cancelled" for row in rows)
+
+    @pytest.mark.asyncio
+    async def test_external_cancellation_closes_run_and_inflight_actions(self, tmp_path):
+        from testforge.reporting.agent_actions import AgentActionJournal
+        from testforge.scenarios import ActionType, Scenario, Step
+
+        scenario = Scenario(
+            id="journal_cancel",
+            description="Cancel a synthetic wait",
+            steps=[Step(action=ActionType.WAIT, duration_sec=10)],
+        )
+        run_dir = tmp_path / "cancel-run"
+        run_dir.mkdir()
+        journal = AgentActionJournal(run_dir, "telegram")
+        task = asyncio.create_task(
+            ScenarioExecutor(bot=MockTelegramBot()).run(scenario, journal=journal)
+        )
+        while not any(
+            json.loads(line)["action_type"] == "wait"
+            and json.loads(line)["status"] == "started"
+            for line in journal.path.read_text(encoding="utf-8").splitlines()
+        ):
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        rows = [json.loads(line) for line in journal.path.read_text(encoding="utf-8").splitlines()]
+        assert rows[-1]["action_type"] == "run"
+        assert rows[-1]["status"] == "cancelled"
+        assert rows[-1]["error_code"] == "CANCELLED"
+        assert any(row["action_type"] == "scenario_step" and row["status"] == "cancelled" for row in rows)
+
+    @pytest.mark.asyncio
+    async def test_reset_failure_still_records_run_and_prints_journal_path(self, tmp_path, capsys):
+        from testforge.scenarios import ActionType, Scenario, Step
+
+        secret = "private-reset-detail"
+
+        class BrokenResetBot(MockTelegramBot):
+            def reset(self):
+                raise RuntimeError(secret)
+
+        scenario = Scenario(
+            id="journal_reset_failure",
+            description="Fail during mock setup",
+            steps=[Step(action=ActionType.WAIT, duration_sec=0.01)],
+        )
+        store = RunStore(tmp_path / "runs")
+        with pytest.raises(RuntimeError, match=secret):
+            await store.run_scenario(ScenarioExecutor(bot=BrokenResetBot()), scenario)
+
+        run_dir = next((tmp_path / "runs").glob("run-*"))
+        rows = [
+            json.loads(line)
+            for line in (run_dir / "agent-actions.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        assert [row["status"] for row in rows] == ["started", "failed"]
+        assert all(row["action_type"] == "run" for row in rows)
+        assert secret not in (run_dir / "agent-actions.jsonl").read_text(encoding="utf-8")
+        assert "Actions:" in capsys.readouterr().out
+
+    @pytest.mark.asyncio
+    async def test_unavailable_journal_does_not_block_trace_and_cost_save(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        from testforge.scenarios import ActionType, Scenario, Step
+
+        original_open = Path.open
+
+        def fail_journal_creation(path, mode="r", *args, **kwargs):
+            if path.name == "agent-actions.jsonl" and mode == "x":
+                raise OSError("private filesystem detail")
+            return original_open(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", fail_journal_creation)
+        scenario = Scenario(
+            id="journal_unavailable",
+            description="Run with journal storage disabled",
+            steps=[Step(action=ActionType.WAIT, duration_sec=0.01)],
+        )
+        result, run_dir = await RunStore(tmp_path / "runs").run_scenario(
+            ScenarioExecutor(bot=MockTelegramBot()), scenario
+        )
+
+        output = capsys.readouterr().out
+        assert result.passed is True
+        assert (run_dir / "trace.json").is_file()
+        assert (run_dir / "cost.json").is_file()
+        assert not (run_dir / "agent-actions.jsonl").exists()
+        assert "Trace:" in output
+        assert "Actions:" not in output
+        assert "private filesystem detail" not in output
+
+    @pytest.mark.asyncio
+    async def test_parallel_runs_keep_journal_sequences_and_run_ids_isolated(self, tmp_path):
+        from testforge.scenarios import ActionType, Scenario, Step
+
+        scenario = Scenario(
+            id="parallel_journal",
+            description="Two independent mock runs",
+            steps=[Step(action=ActionType.WAIT, duration_sec=0.01)],
+        )
+        store = RunStore(tmp_path / "runs")
+        runs = await asyncio.gather(
+            store.run_scenario(ScenarioExecutor(bot=MockTelegramBot()), scenario),
+            store.run_scenario(ScenarioExecutor(bot=MockTelegramBot()), scenario),
+        )
+
+        assert runs[0][1] != runs[1][1]
+        for _result, run_dir in runs:
+            rows = [
+                json.loads(line)
+                for line in (run_dir / "agent-actions.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            assert rows[0]["run_id"] == run_dir.name
+            assert [row["sequence"] for row in rows] == list(range(1, len(rows) + 1))
+
+    @pytest.mark.asyncio
+    async def test_existing_run_api_has_no_journal_side_effect(self, tmp_path):
+        from testforge.scenarios import ActionType, Scenario, Step
+
+        scenario = Scenario(
+            id="legacy_journal_test",
+            description="Keep legacy executor callers artifact-compatible",
+            steps=[Step(action=ActionType.WAIT, duration_sec=0.01)],
+        )
+        result = await ScenarioExecutor(bot=MockTelegramBot()).run(scenario)
+        run_dir = RunStore(tmp_path / "runs").save_run(result)
+
+        assert (run_dir / "trace.json").is_file()
+        assert (run_dir / "cost.json").is_file()
+        assert not (run_dir / "agent-actions.jsonl").exists()
 
     @pytest.mark.asyncio
     async def test_expect_response_count(self, executor):

@@ -28,7 +28,7 @@ class AnthropicProvider(LLMProvider):
         "default": {"input": 3.0, "output": 15.0},
     }
 
-    def __init__(self, config: LLMConfig):
+    def __init__(self, config: LLMConfig, *, sdk_max_retries: int | None = None):
         """
         Initialize Anthropic provider.
 
@@ -41,7 +41,10 @@ class AnthropicProvider(LLMProvider):
             )
 
         self.config = config
-        self.client = AsyncAnthropic(api_key=config.api_key)
+        client_options: dict[str, Any] = {"api_key": config.api_key}
+        if sdk_max_retries is not None:
+            client_options["max_retries"] = sdk_max_retries
+        self.client = AsyncAnthropic(**client_options)
 
     async def complete(
         self,

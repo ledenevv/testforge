@@ -78,7 +78,7 @@ class BotTarget(BaseModel):
 class LLMConfig(BaseModel):
     """LLM provider configuration."""
 
-    provider: Literal["anthropic", "openai", "mock"] = Field(
+    provider: Literal["anthropic", "openai", "deepseek", "mock"] = Field(
         description="LLM provider name"
     )
     api_key: str = Field(description="API key (use env var)")

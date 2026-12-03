@@ -31,6 +31,12 @@ dev = [
     "mypy>=1.13",
     "types-pyyaml>=6.0",
 ]
+web = [
+    "playwright>=1.48",
+]
+web-mcp = [
+    "mcp==2.3.0",
+]
 
 [project.scripts]
 testforge = "testforge.cli:app"

@@ -21,6 +21,8 @@ ENV_API_ID = "TESTFORGE_TG_API_ID"
 ENV_API_HASH = "TESTFORGE_TG_API_HASH"
 ENV_SESSION = "TESTFORGE_TG_SESSION"
 ENV_BOT = "TESTFORGE_TG_BOT"
+ENV_ACCOUNT_ID = "TESTFORGE_TG_ACCOUNT_ID"
+ENV_USER_ID = "TESTFORGE_TG_USER_ID"
 REQUIRED_ENV = (ENV_API_ID, ENV_API_HASH, ENV_SESSION, ENV_BOT)
 
 
@@ -31,18 +33,32 @@ class TelegramUserBotError(RuntimeError):
 class TelegramUserBot:
     """Sends and receives as a test user. Satisfies the TelegramBot protocol."""
 
-    def __init__(self, client: TelegramClient, bot_username: str) -> None:
+    def __init__(
+        self,
+        client: TelegramClient,
+        bot_username: str,
+        *,
+        test_account_id: str | None = None,
+        expected_user_id: int | None = None,
+    ) -> None:
         self.client = client
         self.bot_username = bot_username.lstrip("@")
+        self.test_account_id = test_account_id
+        self.expected_user_id = expected_user_id
         self.sent_messages: list[TelegramMessage] = []
         self._replies: asyncio.Queue[TelegramMessage] = asyncio.Queue()
         self._bot_id: int | None = None
         self._me: TelegramUser | None = None
+        self._authenticated_user_id: int | None = None
         self._update_id = 0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Self:
-        """Build the client from TESTFORGE_TG_* variables. Nothing connects until start()."""
+        """Build from TESTFORGE_TG_* variables without connecting.
+
+        Scenario execution additionally requires TESTFORGE_TG_ACCOUNT_ID and
+        TESTFORGE_TG_USER_ID; standalone adapter use keeps them optional.
+        """
         source = os.environ if env is None else env
         missing = [name for name in REQUIRED_ENV if not source.get(name)]
         if missing:
@@ -51,8 +67,24 @@ class TelegramUserBot:
             api_id = int(source[ENV_API_ID])
         except ValueError as e:
             raise TelegramUserBotError(f"{ENV_API_ID} must be a number") from e
+        raw_user_id = source.get(ENV_USER_ID)
+        expected_user_id = None
+        if raw_user_id is not None:
+            if (
+                not isinstance(raw_user_id, str)
+                or not raw_user_id.isascii()
+                or not raw_user_id.isdigit()
+                or int(raw_user_id) <= 0
+            ):
+                raise TelegramUserBotError(f"{ENV_USER_ID} must be a positive decimal number")
+            expected_user_id = int(raw_user_id)
         client = TelegramClient(StringSession(source[ENV_SESSION]), api_id, source[ENV_API_HASH])
-        return cls(client, source[ENV_BOT])
+        return cls(
+            client,
+            source[ENV_BOT],
+            test_account_id=source.get(ENV_ACCOUNT_ID),
+            expected_user_id=expected_user_id,
+        )
 
     async def start(self) -> None:
         """Connect with the saved session, check the target is a bot, and listen for replies."""
@@ -64,6 +96,9 @@ class TelegramUserBot:
                 "The session is not authorized. Create one with scripts/telegram_login.py"
             )
         me = await self.client.get_me()
+        self._authenticated_user_id = (
+            me.id if isinstance(me.id, int) and not isinstance(me.id, bool) and me.id > 0 else None
+        )
         self._me = TelegramUser(
             id=me.id,
             is_bot=False,
@@ -75,6 +110,11 @@ class TelegramUserBot:
             raise TelegramUserBotError(f"@{self.bot_username} is not a bot")
         self._bot_id = entity.id
         self.client.add_event_handler(self._on_reply, events.NewMessage(from_users=entity.id))
+
+    @property
+    def authenticated_user_id(self) -> int | None:
+        """The numeric Telegram identity returned by the authenticated session."""
+        return self._authenticated_user_id
 
     async def send_message(self, text: str) -> TelegramMessage:
         """Send a text message to the bot, as the test user."""

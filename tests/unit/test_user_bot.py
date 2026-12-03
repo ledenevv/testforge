@@ -13,6 +13,9 @@ from telethon.sessions import StringSession
 
 from testforge.telegram import TelegramBot
 from testforge.telegram.user_bot import TelegramUserBot, TelegramUserBotError
+from testforge.account_lock import AccountRunBlocked, hold_test_account
+from testforge.executor import ScenarioExecutor
+from testforge.scenarios import ActionType, Scenario, Step
 
 BOT_ID = 777000111
 ME_ID = 555000222
@@ -32,15 +35,20 @@ ENV = {
     "TESTFORGE_TG_API_HASH": "0123456789abcdef0123456789abcdef",
     "TESTFORGE_TG_SESSION": _session_string(),
     "TESTFORGE_TG_BOT": "@ask_toby_staging_bot",
+    "TESTFORGE_TG_ACCOUNT_ID": "acct-7",
+    "TESTFORGE_TG_USER_ID": str(ME_ID),
 }
 
 
 class FakeTelethonClient:
     """Stands in for telethon.TelegramClient. Records calls and delivers replies on demand."""
 
-    def __init__(self, *, authorized: bool = True, bot_is_bot: bool = True) -> None:
+    def __init__(
+        self, *, authorized: bool = True, bot_is_bot: bool = True, me_id: int = ME_ID
+    ) -> None:
         self.authorized = authorized
         self.bot_is_bot = bot_is_bot
+        self.me_id = me_id
         self.sent: list[tuple[int, str]] = []
         self.files: list[dict[str, object]] = []
         self.handlers: list[tuple[object, object]] = []
@@ -54,7 +62,7 @@ class FakeTelethonClient:
         return self.authorized
 
     async def get_me(self) -> SimpleNamespace:
-        return SimpleNamespace(id=ME_ID, first_name="Tester", username="tester")
+        return SimpleNamespace(id=self.me_id, first_name="Tester", username="tester")
 
     async def get_entity(self, username: str) -> SimpleNamespace:
         return SimpleNamespace(id=BOT_ID, bot=self.bot_is_bot, username=username)
@@ -115,7 +123,29 @@ class TestSettings:
         bot = TelegramUserBot.from_env(ENV)
 
         assert bot.bot_username == "ask_toby_staging_bot"
+        assert bot.test_account_id == "acct-7"
+        assert bot.expected_user_id == ME_ID
         assert bot.sent_messages == []
+
+    def test_from_env_keeps_legacy_adapter_settings_usable_without_run_binding(self):
+        legacy_env = {key: value for key, value in ENV.items() if key not in {
+            "TESTFORGE_TG_ACCOUNT_ID", "TESTFORGE_TG_USER_ID"
+        }}
+
+        bot = TelegramUserBot.from_env(legacy_env)
+
+        assert bot.test_account_id is None
+        assert bot.expected_user_id is None
+
+    @pytest.mark.parametrize("value", ["", " 555000222", "555000222 ", "0", "-1", "abc"])
+    def test_user_id_must_be_a_positive_unpadded_decimal(self, value):
+        with pytest.raises(TelegramUserBotError, match="TESTFORGE_TG_USER_ID"):
+            TelegramUserBot.from_env({**ENV, "TESTFORGE_TG_USER_ID": value})
+
+    def test_account_id_is_preserved_exactly_for_canonical_lock_key(self):
+        bot = TelegramUserBot.from_env({**ENV, "TESTFORGE_TG_ACCOUNT_ID": "Acct-A"})
+
+        assert bot.test_account_id == "Acct-A"
 
 
 class TestStart:
@@ -148,6 +178,19 @@ class TestStart:
         await bot.start()
 
         assert len(fake.handlers) == 1
+
+    @pytest.mark.asyncio
+    async def test_start_exposes_actual_authenticated_telegram_user_id(self):
+        bot = TelegramUserBot(
+            FakeTelethonClient(),
+            "ask_toby_staging_bot",
+            test_account_id="acct-7",
+            expected_user_id=ME_ID,
+        )
+
+        await bot.start()
+
+        assert bot.authenticated_user_id == ME_ID
 
 
 class TestSending:
@@ -239,3 +282,195 @@ class TestLifecycle:
         bot = TelegramUserBot(FakeTelethonClient(), "ask_toby_staging_bot")
 
         assert isinstance(bot, TelegramBot)
+
+
+def _one_message_scenario() -> Scenario:
+    return Scenario(
+        id="account_lock_test",
+        description="Exercise the Telegram account run guard",
+        steps=[Step(action=ActionType.SEND_MESSAGE, text="/start")],
+    )
+
+
+class TestScenarioAccountLock:
+    @pytest.mark.asyncio
+    async def test_same_account_held_by_another_path_blocks_before_reset_or_send(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+        bot = TelegramUserBot(
+            FakeTelethonClient(),
+            "ask_toby_staging_bot",
+            test_account_id="acct-7",
+            expected_user_id=ME_ID,
+        )
+        await bot.start()
+        reset_called = False
+
+        def unexpected_reset():
+            nonlocal reset_called
+            reset_called = True
+
+        bot.reset = unexpected_reset
+        journal_dir = tmp_path / "run-lock-blocked"
+        journal_dir.mkdir()
+        from testforge.reporting.agent_actions import AgentActionJournal
+
+        journal = AgentActionJournal(journal_dir, "telegram")
+        with hold_test_account("acct-7"):
+            with pytest.raises(AccountRunBlocked) as exc_info:
+                await ScenarioExecutor(bot).run(_one_message_scenario(), journal=journal)
+
+        assert exc_info.value.code == "ACCOUNT_IN_USE"
+        assert reset_called is False
+        assert bot.client.sent == []
+        rows = [
+            __import__("json").loads(line)
+            for line in journal.path.read_text(encoding="utf-8").splitlines()
+        ]
+        assert rows[-1]["status"] == "blocked"
+        assert rows[-1]["error_code"] == "ACCOUNT_IN_USE"
+
+    @pytest.mark.asyncio
+    async def test_different_account_can_run_while_first_account_lock_is_held(
+        self, tmp_path, monkeypatch
+    ):
+        import asyncio
+
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+        first_entered = asyncio.Event()
+        release_first = asyncio.Event()
+
+        async def hold_first_account():
+            with hold_test_account("acct-a"):
+                first_entered.set()
+                await release_first.wait()
+
+        first_task = asyncio.create_task(hold_first_account())
+        await asyncio.wait_for(first_entered.wait(), timeout=1)
+        second_bot = TelegramUserBot(
+            FakeTelethonClient(me_id=ME_ID + 1),
+            "ask_toby_staging_bot",
+            test_account_id="acct-b",
+            expected_user_id=ME_ID + 1,
+        )
+        await second_bot.start()
+        try:
+            result = await ScenarioExecutor(second_bot).run(_one_message_scenario())
+        finally:
+            release_first.set()
+            await first_task
+
+        assert result.passed is True
+        assert len(second_bot.client.sent) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("account_id", "expected_user_id", "actual_user_id", "expected_code"),
+        [
+            (None, ME_ID, ME_ID, "TEST_ACCOUNT_ID_REQUIRED"),
+            ("acct-7", None, ME_ID, "TELEGRAM_ACCOUNT_UNVERIFIED"),
+            ("acct-7", ME_ID, None, "TELEGRAM_ACCOUNT_UNVERIFIED"),
+            ("acct-7", ME_ID, ME_ID + 1, "TELEGRAM_ACCOUNT_MISMATCH"),
+        ],
+    )
+    async def test_missing_or_mismatched_identity_blocks_before_reset_or_send(
+        self, account_id, expected_user_id, actual_user_id, expected_code
+    ):
+        bot = TelegramUserBot(
+            FakeTelethonClient(me_id=actual_user_id or ME_ID),
+            "ask_toby_staging_bot",
+            test_account_id=account_id,
+            expected_user_id=expected_user_id,
+        )
+        if actual_user_id is not None:
+            await bot.start()
+        reset_called = False
+
+        def unexpected_reset():
+            nonlocal reset_called
+            reset_called = True
+
+        bot.reset = unexpected_reset
+        with pytest.raises(AccountRunBlocked) as exc_info:
+            await ScenarioExecutor(bot).run(_one_message_scenario())
+
+        assert exc_info.value.code == expected_code
+        assert reset_called is False
+        assert bot.client.sent == []
+
+    @pytest.mark.asyncio
+    async def test_unbound_environment_adapter_is_blocked_only_when_scenario_runs(self, monkeypatch):
+        legacy_env = {key: value for key, value in ENV.items() if key not in {
+            "TESTFORGE_TG_ACCOUNT_ID", "TESTFORGE_TG_USER_ID"
+        }}
+        fake = FakeTelethonClient()
+        monkeypatch.setattr(
+            "testforge.telegram.user_bot.TelegramClient", lambda *_args, **_kwargs: fake
+        )
+        bot = TelegramUserBot.from_env(legacy_env)
+        await bot.start()
+
+        with pytest.raises(AccountRunBlocked) as exc_info:
+            await ScenarioExecutor(bot).run(_one_message_scenario())
+
+        assert exc_info.value.code == "TEST_ACCOUNT_ID_REQUIRED"
+        assert bot.sent_messages == []
+
+    @pytest.mark.asyncio
+    async def test_account_lock_is_released_after_success_failure_and_cancellation(
+        self, tmp_path, monkeypatch
+    ):
+        import asyncio
+
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+        def make_bot(client=None):
+            bot = TelegramUserBot(
+                client or FakeTelethonClient(),
+                "ask_toby_staging_bot",
+                test_account_id="acct-release",
+                expected_user_id=ME_ID,
+            )
+            return bot
+
+        success_bot = make_bot()
+        await success_bot.start()
+        assert (await ScenarioExecutor(success_bot).run(_one_message_scenario())).passed is True
+        with hold_test_account("acct-release"):
+            pass
+
+        class FailingSendClient(FakeTelethonClient):
+            async def send_message(self, entity: int, text: str) -> SimpleNamespace:
+                raise RuntimeError("synthetic send failure")
+
+        failure_bot = make_bot(FailingSendClient())
+        await failure_bot.start()
+        assert (await ScenarioExecutor(failure_bot).run(_one_message_scenario())).passed is False
+        with hold_test_account("acct-release"):
+            pass
+
+        send_started = asyncio.Event()
+
+        class HangingSendClient(FakeTelethonClient):
+            async def send_message(self, entity: int, text: str) -> SimpleNamespace:
+                send_started.set()
+                await asyncio.Event().wait()
+
+        cancel_bot = make_bot(HangingSendClient())
+        await cancel_bot.start()
+        cancel_scenario = Scenario(
+            id="account_lock_cancel",
+            description="Cancel while a fake Telegram send is active",
+            steps=[Step(action=ActionType.SEND_MESSAGE, text="/start")],
+        )
+        task = asyncio.create_task(ScenarioExecutor(cancel_bot).run(cancel_scenario))
+        await asyncio.wait_for(send_started.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with hold_test_account("acct-release"):
+            pass

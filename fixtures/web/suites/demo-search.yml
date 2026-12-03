@@ -1,0 +1,35 @@
+schema_version: 1
+id: demo-search
+title: Search page smoke
+tests:
+  - id: search-is-visible
+    title: Search field is visible
+    steps:
+      - action: goto
+        path: /
+      - action: assert_visible
+        locator:
+          kind: role
+          role: searchbox
+          name: Search
+  - id: search-returns-result
+    title: Search returns the matching result
+    steps:
+      - action: goto
+        path: /
+      - action: fill
+        locator:
+          kind: role
+          role: searchbox
+          name: Search
+        value: TestForge
+      - action: click
+        locator:
+          kind: role
+          role: button
+          name: Search
+      - action: assert_text
+        locator:
+          kind: test_id
+          value: result
+        text: TestForge demo result

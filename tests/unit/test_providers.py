@@ -1,5 +1,6 @@
 """Unit tests for LLM providers."""
 
+import asyncio
 import inspect
 from types import SimpleNamespace
 
@@ -393,3 +394,71 @@ class TestOpenAIProvider:
 
 # Integration tests with real APIs are in tests/integration/
 # They require valid API keys and are not run in CI by default
+
+
+class TestDeepSeekProvider:
+    def test_request_uses_fixed_endpoint_and_json_nonthinking_payload(self, monkeypatch):
+        import testforge.providers.deepseek as deepseek
+
+        clients = []
+
+        class Completions:
+            async def create(self, **kwargs):
+                clients[-1]["payload"] = kwargs
+                return SimpleNamespace(
+                    id="response-id",
+                    choices=[SimpleNamespace(
+                        message=SimpleNamespace(content='{"ok": true}'),
+                        finish_reason="stop",
+                    )],
+                    usage=SimpleNamespace(prompt_tokens=5, completion_tokens=3),
+                )
+
+        def fake_client(**kwargs):
+            clients.append(kwargs)
+            return SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-unrelated-env-key")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://unrelated.invalid/v1")
+        monkeypatch.setattr(deepseek, "AsyncOpenAI", fake_client)
+        config = LLMConfig(provider="deepseek", api_key="sk-deepseek-dummy-key", model="deepseek-flash", retries=0)
+        provider = deepseek.DeepSeekProvider(config)
+        result = asyncio.run(provider.complete("Return a JSON object", max_tokens=2048, timeout_sec=7))
+
+        assert {key: clients[0][key] for key in ("api_key", "base_url", "max_retries")} == {
+            "api_key": "sk-deepseek-dummy-key",
+            "base_url": "https://api.deepseek.com",
+            "max_retries": 0,
+        }
+        assert clients[0]["payload"] == {
+            "model": "deepseek-flash",
+            "max_tokens": 2048,
+            "temperature": config.temperature,
+            "messages": [{"role": "user", "content": "Return a JSON object"}],
+            "response_format": {"type": "json_object"},
+            "extra_body": {"thinking": {"type": "disabled"}},
+            "timeout": 7,
+        }
+        assert result.provider == "deepseek"
+        assert result.model == "deepseek-flash"
+        assert result.metadata["cost_status"] == "unknown"
+
+    def test_request_failure_is_single_attempt_and_does_not_expose_details(self, monkeypatch):
+        import testforge.providers.deepseek as deepseek
+        calls = []
+
+        class Completions:
+            async def create(self, **kwargs):
+                calls.append(kwargs)
+                raise RuntimeError("credential or URL details")
+
+        monkeypatch.setattr(deepseek, "AsyncOpenAI", lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(completions=Completions())
+        ))
+        provider = deepseek.DeepSeekProvider(LLMConfig(
+            provider="deepseek", api_key="sk-deepseek-dummy-key", retries=0,
+        ))
+        with pytest.raises(RuntimeError, match="DeepSeek API request failed") as exc:
+            asyncio.run(provider.complete("Return JSON"))
+        assert "credential or URL details" not in str(exc.value)
+        assert len(calls) == 1

@@ -2,6 +2,9 @@
 
 import json
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
 
 import pytest
 from pydantic import ValidationError
@@ -115,6 +118,43 @@ class TestRunFolders:
 
         assert first != second
         assert first.is_dir() and second.is_dir()
+
+    def test_simultaneous_runs_get_distinct_folders(self, tmp_path):
+        store = RunStore(tmp_path)
+        barrier = Barrier(8)
+
+        def create():
+            barrier.wait()
+            return store.create_run(NOW)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            runs = list(pool.map(lambda _: create(), range(8)))
+
+        assert len(set(runs)) == 8
+        assert all(path.is_dir() for path in runs)
+
+    def test_root_file_fails_promptly_instead_of_retrying_child_names(self, tmp_path, monkeypatch):
+        root = tmp_path / "runs"
+        root.write_text("not a directory", encoding="utf-8")
+        original_mkdir = Path.mkdir
+        calls = 0
+
+        class RetryLimitReached(Exception):
+            pass
+
+        def bounded_mkdir(path, mode=0o777, parents=False, exist_ok=False):
+            nonlocal calls
+            calls += 1
+            if calls > 3:
+                raise RetryLimitReached
+            return original_mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+        monkeypatch.setattr(Path, "mkdir", bounded_mkdir)
+
+        with pytest.raises(FileExistsError):
+            RunStore(root).create_run(NOW)
+
+        assert calls == 1
 
 
 class TestSaveAndLoad:

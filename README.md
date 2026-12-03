@@ -78,6 +78,16 @@ testforge report --run-id latest --format html
 
 Open `runs/latest/report.html` in your browser. Should show **PASS**, cost ~$0.13, LLM-judge score ~8.5/10.
 
+### Agent action journal
+
+Web commands `testforge web run` and `testforge web --target beta` write `agent-actions.jsonl` beside their other run artifacts. In this checkout, Telegram journaling is available through the Python entry point `await RunStore(...).run_scenario(executor, scenario)`. The Telegram CLI command `testforge run` is still a stub and does not create a journal. Each journal records start and terminal events with allowlisted metadata. It never includes tool arguments or captured page content. Direct Codex interactions outside TestForge do not generate journal entries.
+
+On Windows, inspect a web run with:
+
+```powershell
+Get-Content 'runs/web/<run-id>/agent-actions.jsonl' | ForEach-Object { $_ | ConvertFrom-Json } | Format-Table sequence, test_id, step, action_type, status, duration_ms, error_code
+```
+
 ---
 
 ## Project Structure
@@ -139,23 +149,45 @@ testforge run --scenario single_upload.yml --mode mock
 
 Tests against the staging ask-toby bot. TestForge sends messages from a dedicated Telegram test account over MTProto (ADR-006), because the Bot API cannot carry a conversation with a bot.
 
+The guarded Telegram entry point is `RunStore.run_scenario(ScenarioExecutor(bot), scenario)`. Connect `TelegramUserBot` with `await bot.start()` before the call and close it with `await bot.close()` after. `ScenarioExecutor` checks that the authenticated numeric MTProto user ID matches `TESTFORGE_TG_USER_ID`, then reserves the associated canonical Ask-Toby ID from `TESTFORGE_TG_ACCOUNT_ID` for the run. The current `testforge run` CLI is still a stub and does not exercise this guarded path.
+
 **Requires:**
 - `TESTFORGE_TG_API_ID` and `TESTFORGE_TG_API_HASH` (from https://my.telegram.org)
 - `TESTFORGE_TG_SESSION` (create once with `python scripts/telegram_login.py`)
 - `TESTFORGE_TG_BOT` (username of the staging bot)
+- `TESTFORGE_TG_ACCOUNT_ID` (canonical Ask-Toby internal ID for this Telegram account)
+- `TESTFORGE_TG_USER_ID` (verified numeric MTProto ID of that same Telegram account)
+
+The two IDs name different identity systems and must both identify the same configured test account. TestForge reserves the canonical account ID with a per-user OS lock under `%LOCALAPPDATA%\TestForge\account-locks` on Windows or the user state directory on other systems. This prevents overlapping runs for that account across processes and checkouts on the same host and OS user. Different account IDs can run independently. Keep the existing phone/session credentials unchanged.
+
+For the beta web runner, `E2E_EXPECTED_ACCOUNT_ID` remains the canonical Ask-Toby internal ID used to verify the web session.
 
 **Use for:**
 - E2E validation before production deploy
 - Baseline establishment
 - Regression detection
 
-```bash
-export TESTFORGE_TG_API_ID=<api_id>
-export TESTFORGE_TG_API_HASH=<api_hash>
-export TESTFORGE_TG_SESSION=<session string>
-export TESTFORGE_TG_BOT=<staging bot username>
-export TESTFORGE_MODE=real
-testforge run --scenario single_upload.yml --mode real
+```python
+import asyncio
+
+from testforge.executor.scenario_executor import ScenarioExecutor
+from testforge.reporting.run_store import RunStore
+from testforge.scenarios.loader import load_scenario
+from testforge.telegram.user_bot import TelegramUserBot
+
+
+async def main():
+    bot = TelegramUserBot.from_env()
+    await bot.start()
+    try:
+        await RunStore().run_scenario(
+            ScenarioExecutor(bot), load_scenario("fixtures/scenarios/single_upload.yml")
+        )
+    finally:
+        await bot.close()
+
+
+asyncio.run(main())
 ```
 
 ---
@@ -215,6 +247,7 @@ Workflow file: `.github/workflows/testforge.yml`
 
 ## Documentation
 
+- **[Ask Toby web beta runbook](docs/ASK_TOBY_WEB_BETA.md)** — browser scenario covering upload, review, and chat on staging
 - **[GETTING_STARTED.md](docs/GETTING_STARTED.md)** — detailed installation & first test
 - **[SCENARIO_AUTHORING.md](docs/SCENARIO_AUTHORING.md)** — how to write scenarios
 - **[ADDING_FIXTURES.md](docs/ADDING_FIXTURES.md)** — how to generate synthetic lab reports

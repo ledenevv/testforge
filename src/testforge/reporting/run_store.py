@@ -12,10 +12,16 @@ Layout::
 
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
+from testforge.reporting.agent_actions import AgentActionJournal
 from testforge.scenarios.models import ExecutionTrace, ScenarioResult
+
+if TYPE_CHECKING:
+    from testforge.executor.scenario_executor import ScenarioExecutor
+    from testforge.scenarios.models import Scenario
 
 TRACE_FILE = "trace.json"
 COST_FILE = "cost.json"
@@ -86,14 +92,17 @@ class RunStore:
 
     def create_run(self, now: datetime | None = None) -> Path:
         """Create runs/run-YYYYMMDD-HHMMSS/, with a numeric suffix if that name is taken."""
+        self.root.mkdir(parents=True, exist_ok=True)
         stamp = (now or datetime.now()).strftime("run-%Y%m%d-%H%M%S")
         run_dir = self.root / stamp
         suffix = 1
-        while run_dir.exists():
-            run_dir = self.root / f"{stamp}-{suffix}"
-            suffix += 1
-        run_dir.mkdir(parents=True)
-        return run_dir
+        while True:
+            try:
+                run_dir.mkdir()
+                return run_dir
+            except FileExistsError:
+                run_dir = self.root / f"{stamp}-{suffix}"
+                suffix += 1
 
     def save_trace(self, run_dir: Path, trace: ExecutionTrace) -> Path:
         path = run_dir / TRACE_FILE
@@ -137,13 +146,57 @@ class RunStore:
         """
         if result.trace is None:
             raise ValueError("result has no execution trace to save")
-
         run_dir = self.create_run(now)
+        self._save_result(run_dir, result, calls=calls, budget_usd=budget_usd)
+        return run_dir
+
+    async def run_scenario(
+        self,
+        executor: "ScenarioExecutor",
+        scenario: "Scenario",
+        *,
+        calls: list[LLMCall] | None = None,
+        budget_usd: float | None = None,
+        now: datetime | None = None,
+    ) -> tuple[ScenarioResult, Path]:
+        """Run and save one scenario with an early-created Telegram action journal."""
+        run_dir = self.create_run(now)
+        journal = AgentActionJournal(run_dir, "telegram", warn=print)
+        try:
+            result = await executor.run(scenario, journal=journal)
+        except BaseException:
+            if journal.available:
+                print(f"Actions: {journal.path}")
+            raise
+        if budget_usd is None:
+            budget_usd = scenario.validation.cost_budget_usd
+        try:
+            self._save_result(run_dir, result, calls=calls, budget_usd=budget_usd)
+        except BaseException:
+            if journal.available:
+                print(f"Actions: {journal.path}")
+            raise
+        message = f"Trace: {run_dir / TRACE_FILE}"
+        if journal.available:
+            message += f" | Actions: {journal.path}"
+        print(message)
+        return result, run_dir
+
+    def _save_result(
+        self,
+        run_dir: Path,
+        result: ScenarioResult,
+        *,
+        calls: list[LLMCall] | None = None,
+        budget_usd: float | None = None,
+    ) -> None:
+        """Write the legacy trace/cost artifacts and latest pointer into a run folder."""
+        if result.trace is None:
+            raise ValueError("result has no execution trace to save")
         self.save_trace(run_dir, result.trace)
         report = CostReport.from_calls(result.scenario_id, calls or [], budget_usd)
         self.save_cost(run_dir, report)
         (self.root / LATEST_POINTER).write_text(run_dir.name, encoding="utf-8")
-        return run_dir
 
     def resolve(self, ref: str = "latest") -> Path:
         """

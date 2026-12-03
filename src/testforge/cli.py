@@ -7,12 +7,14 @@ import typer
 from typing_extensions import Annotated
 
 from testforge.config import ForgeConfig, load_config, save_config
+from testforge.web_cli import web_app
 
 app = typer.Typer(
     name="testforge",
     help="E2E testing framework for ask-toby Telegram bot",
     add_completion=False,
 )
+app.add_typer(web_app)
 
 
 @app.command()

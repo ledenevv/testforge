@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>TestForge web demo</title>
+  </head>
+  <body>
+    <main>
+      <h1>TestForge web demo</h1>
+      <form id="search-form">
+        <label for="search">Search</label>
+        <input id="search" type="search" role="searchbox">
+        <button type="submit">Search</button>
+      </form>
+      <p data-testid="result" hidden></p>
+    </main>
+    <script>
+      document.querySelector("#search-form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        const result = document.querySelector("[data-testid=result]");
+        result.textContent = document.querySelector("#search").value === "TestForge"
+          ? "TestForge demo result"
+          : "No matching result";
+        result.hidden = false;
+      });
+    </script>
+  </body>
+</html>
