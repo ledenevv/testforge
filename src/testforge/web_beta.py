@@ -22,9 +22,14 @@ UPLOAD_FILE = (
     Path(__file__).resolve().parents[2]
     / "fixtures/documents/lab_report_001_biochem_normal.pdf"
 )
+DOCUMENTS_UPLOAD_FILE = (
+    Path(__file__).resolve().parents[2]
+    / "fixtures/documents/lab_report_004_mixed_flags.pdf"
+)
 PROFILE_NAME = "TestForge/profiles/ask-toby-beta"
 LOGIN_TIMEOUT_SECONDS = 300
 LOGIN_POLL_SECONDS = 5
+SUITE_CHECK_TIMEOUT_SECONDS = 30
 
 
 class BetaRunError(RuntimeError):
@@ -72,12 +77,47 @@ def _matches_expected_alt(text: str) -> bool:
     return False
 
 
+async def _extract_uploaded_document_id(response) -> tuple[str, str]:
+    """Validate one beta upload response and return its document and batch IDs."""
+    try:
+        path = urlsplit(response.url).path
+        method = response.request.method
+        envelope = await response.json()
+    except Exception:
+        raise BetaRunError("UPLOAD_RESPONSE_INVALID", blocked=False) from None
+    match = re.fullmatch(r"/v1/batches/([A-Za-z0-9_-]+)/files", path)
+    data = envelope.get("data") if isinstance(envelope, dict) else None
+    document = data.get("document") if isinstance(data, dict) else None
+    document_id = document.get("id") if isinstance(document, dict) else None
+    if not (
+        _is_beta_origin(response.url)
+        and method == "POST"
+        and match is not None
+        and 200 <= response.status < 300
+        and isinstance(document_id, str)
+        and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", document_id)
+    ):
+        raise BetaRunError("UPLOAD_RESPONSE_INVALID", blocked=False)
+    return document_id, match.group(1)
+
+
+def _validate_review_identity(review_url: str, batch_id: str) -> None:
+    match = re.fullmatch(r"/reviews/([A-Za-z0-9_-]+)", urlsplit(review_url).path)
+    if match is None or match.group(1) != batch_id:
+        raise BetaRunError("REVIEW_IDENTITY_MISMATCH", blocked=False)
+
+
 class _JournalActions:
-    def __init__(self, journal, test_id: str = "web-beta") -> None:
+    def __init__(self, journal, test_id: str = "web-beta", *, phase_scoped: bool = False) -> None:
         self.journal = journal
         self.test_id = test_id
+        self.phase_scoped = phase_scoped
         self.step = 0
         self.attempts: dict[str, int] = {}
+
+    def set_phase(self, phase: str) -> None:
+        if self.phase_scoped:
+            self.test_id = f"web-beta-{phase}"
 
     @asynccontextmanager
     async def action(self, name: str, *, attempt: int | None = None):
@@ -150,10 +190,13 @@ async def run_beta(
     record: Callable[[str, str, int, str | None], None],
     profile: bool = False,
     journal=None,
+    suite: str | None = None,
 ) -> None:
     """Check the authenticated beta session and optionally run the approved smoke flow."""
     if (not profile and not (cookie or "").strip()) or not expected_account_id.strip():
         raise BetaRunError("MISSING_CREDENTIALS", blocked=True)
+    if suite is not None and (not profile or suite not in {"documents-markers", "web-regression"}):
+        raise BetaRunError("UNSUPPORTED_SUITE", blocked=True)
 
     profile_dir = None
     if profile:
@@ -169,7 +212,8 @@ async def run_beta(
     except ImportError:
         raise BetaRunError("PLAYWRIGHT_UNAVAILABLE", blocked=True) from None
 
-    actions = _JournalActions(journal)
+    actions = _JournalActions(journal, phase_scoped=suite is not None)
+    actions.set_phase("session")
     async with AsyncExitStack() as run_scope:
         playwright = await run_scope.enter_async_context(async_playwright())
         phase = "session"
@@ -222,7 +266,41 @@ async def run_beta(
             if preflight:
                 return
 
+            if suite == "web-regression":
+                phase = "chat_history"
+                actions.set_phase(phase)
+                phase_started = time.monotonic()
+                page = await context.new_page()
+                await guard.attach(context, page)
+                from testforge import web_beta_regression
+
+                checks = (
+                    ("chat_history", web_beta_regression.check_chat_history,
+                     {"base_url": BASE_URL}, "CHAT_HISTORY_FAILED"),
+                    ("family", web_beta_regression.check_family,
+                     {"base_url": BASE_URL}, "FAMILY_FAILED"),
+                    ("profile_memory", web_beta_regression.check_profile_memory,
+                     {"base_url": BASE_URL}, "PROFILE_MEMORY_FAILED"),
+                )
+                for phase, check, kwargs, failure_code in checks:
+                    actions.set_phase(phase)
+                    phase_started = time.monotonic()
+                    async with actions.action("verify_state"):
+                        try:
+                            result = await asyncio.wait_for(
+                                check(page, **kwargs), timeout=SUITE_CHECK_TIMEOUT_SECONDS
+                            )
+                        except Exception:
+                            guard.check()
+                            raise BetaRunError(failure_code, blocked=False) from None
+                        guard.check()
+                        if phase == "family" and result is False:
+                            raise BetaRunError("REGRESSION_FAMILY_UNAVAILABLE", blocked=True)
+                    record(phase, "passed", int((time.monotonic() - phase_started) * 1000), None)
+                return
+
             phase = "upload"
+            actions.set_phase(phase)
             phase_started = time.monotonic()
             page = await context.new_page()
 
@@ -235,7 +313,27 @@ async def run_beta(
                 if await file_input.count() == 0:
                     file_input = page.locator('input[type="file"]')
             async with actions.action("select_file"):
-                await file_input.set_input_files(str(UPLOAD_FILE))
+                if suite == "documents-markers":
+                    try:
+                        async with page.expect_response(
+                            lambda response: (
+                                _is_beta_origin(response.url)
+                                and response.request.method == "POST"
+                                and re.fullmatch(
+                                    r"/v1/batches/[A-Za-z0-9_-]+/files", urlsplit(response.url).path
+                                ) is not None
+                            )
+                        ) as upload_response_info:
+                            await file_input.set_input_files(str(DOCUMENTS_UPLOAD_FILE))
+                        upload_response = await upload_response_info.value
+                        if upload_response.status == 429:
+                            raise BetaRunError("RATE_LIMITED", blocked=True)
+                        document_id, batch_id = await _extract_uploaded_document_id(upload_response)
+                    except Exception:
+                        guard.check()
+                        raise
+                else:
+                    await file_input.set_input_files(str(UPLOAD_FILE))
             async with actions.action("wait"):
                 await (
                     page.get_by_role("region", name="Это всё?")
@@ -250,6 +348,7 @@ async def run_beta(
             guard.check()
             record("upload", "passed", int((time.monotonic() - phase_started) * 1000), None)
             phase = "review"
+            actions.set_phase(phase)
             phase_started = time.monotonic()
             review_link = ready.get_by_role("link", name="Открыть разбор")
             async with actions.action("read_text"):
@@ -260,6 +359,10 @@ async def run_beta(
                     raise BetaRunError("ORIGIN_BLOCKED", blocked=True)
                 if not re.fullmatch(r"/reviews/[A-Za-z0-9_-]+", urlsplit(review_url).path):
                     raise BetaRunError("REVIEW_ROUTE_INVALID", blocked=False)
+                if suite == "documents-markers":
+                    _validate_review_identity(review_url, batch_id)
+            if suite == "documents-markers":
+                from testforge import web_beta_documents
             async with actions.action("click"):
                 await review_link.click()
             async with actions.action("wait_for_url"):
@@ -267,9 +370,43 @@ async def run_beta(
             async with actions.action("wait"):
                 await page.get_by_role("main").wait_for(timeout=30_000)
             guard.check()
+            if suite == "documents-markers":
+                async with actions.action("verify_state"):
+                    try:
+                        await asyncio.wait_for(
+                            web_beta_documents.check_review_ready(page),
+                            timeout=SUITE_CHECK_TIMEOUT_SECONDS,
+                        )
+                    except Exception:
+                        guard.check()
+                        raise BetaRunError("REVIEW_FAILED", blocked=False) from None
+                    guard.check()
             record("review", "passed", int((time.monotonic() - phase_started) * 1000), None)
 
+            if suite == "documents-markers":
+                for phase, check, kwargs, failure_code in (
+                    ("archive", web_beta_documents.check_archive,
+                     {"base_url": BASE_URL, "review_url": review_url, "document_id": document_id},
+                     "ARCHIVE_FAILED"),
+                    ("markers", web_beta_documents.check_markers,
+                     {"base_url": BASE_URL, "document_id": document_id}, "MARKERS_FAILED"),
+                ):
+                    actions.set_phase(phase)
+                    phase_started = time.monotonic()
+                    async with actions.action("verify_state"):
+                        try:
+                            await asyncio.wait_for(
+                                check(page, **kwargs), timeout=SUITE_CHECK_TIMEOUT_SECONDS
+                            )
+                        except Exception:
+                            guard.check()
+                            raise BetaRunError(failure_code, blocked=False) from None
+                        guard.check()
+                    record(phase, "passed", int((time.monotonic() - phase_started) * 1000), None)
+                return
+
             phase = "chat"
+            actions.set_phase(phase)
             phase_started = time.monotonic()
             chat_started = time.monotonic()
             async with actions.action("browser_navigate"):
@@ -458,6 +595,7 @@ async def run_beta_profile(
     record: Callable[[str, str, int, str | None], None],
     journal=None,
     smoke: bool = False,
+    suite: str | None = None,
 ) -> None:
     """Use TestForge's private beta profile for login, preflight, or approved smoke."""
     if smoke:
@@ -468,6 +606,7 @@ async def run_beta_profile(
             record=record,
             profile=True,
             journal=journal,
+            suite=suite,
         )
         return
     if not expected_account_id.strip():

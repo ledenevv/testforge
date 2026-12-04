@@ -138,3 +138,18 @@ def test_blocked_terminal_preserves_allowlisted_error_code(tmp_path: Path) -> No
     terminal = events(run / "agent-actions.jsonl")[1]
     assert terminal["status"] == "blocked"
     assert terminal["error_code"] == "PREREQUISITE_BLOCKED"
+
+
+@pytest.mark.parametrize("code", [
+    "ARCHIVE_FAILED", "MARKERS_FAILED", "CHAT_HISTORY_FAILED", "FAMILY_FAILED",
+    "PROFILE_MEMORY_FAILED", "REGRESSION_FAMILY_UNAVAILABLE", "UPLOAD_RESPONSE_INVALID",
+    "REVIEW_IDENTITY_MISMATCH",
+])
+def test_beta_suite_codes_are_preserved(tmp_path: Path, code: str) -> None:
+    run = tmp_path / "run-suite"
+    run.mkdir()
+    journal = AgentActionJournal(run, "web")
+    journal.start("verify_state").finish("failed", error_code=code)
+
+    terminal = events(run / "agent-actions.jsonl")[1]
+    assert terminal["error_code"] == code

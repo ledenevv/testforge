@@ -58,6 +58,15 @@ _KNOWN_CODES = {
     "CHAT_REPLY_TIMEOUT",
     "ALT_ANSWER_INVALID",
     "DISCLAIMER_MISSING",
+    "ARCHIVE_FAILED",
+    "MARKERS_FAILED",
+    "CHAT_HISTORY_FAILED",
+    "FAMILY_FAILED",
+    "PROFILE_MEMORY_FAILED",
+    "REGRESSION_FAMILY_UNAVAILABLE",
+    "UPLOAD_RESPONSE_INVALID",
+    "REVIEW_IDENTITY_MISMATCH",
+    "UNSUPPORTED_SUITE",
     "SESSION_FAILED",
     "UPLOAD_FAILED",
     "REVIEW_FAILED",
@@ -67,6 +76,11 @@ _KNOWN_CODES = {
     "incomplete_run",
 }
 _KNOWN_STEPS = {"environment", "beta_run", "session", "upload", "review", "chat"}
+_SUITES = {
+    "documents-markers": ("web_documents_markers", ["session", "upload", "review", "archive", "markers"]),
+    "web-regression": ("web_regression", ["session", "chat_history", "family", "profile_memory"]),
+}
+_KNOWN_STEPS.update(*(set(phases) for _, phases in _SUITES.values()))
 
 
 @case_app.command("generate")
@@ -123,9 +137,15 @@ def web(
     use_profile: Annotated[
         bool, typer.Option("--use-profile", help="Use the dedicated browser profile")
     ] = False,
+    suite: Annotated[
+        str | None, typer.Option("--suite", help="Run a supported profile suite")
+    ] = None,
 ) -> None:
     """Run the beta browser check and save an allowlisted result report."""
     if ctx.invoked_subcommand is not None:
+        if suite is not None:
+            typer.echo("--suite can only be used with the beta browser check.")
+            raise typer.Exit(2)
         return
     if target != "beta":
         if target is None:
@@ -136,6 +156,13 @@ def web(
     if login and (preflight or use_profile):
         typer.echo("Use --login alone, or --preflight --use-profile for preflight.")
         raise typer.Exit(2)
+    if suite is not None:
+        if suite not in _SUITES:
+            typer.echo("Unsupported suite. Supported suites: documents-markers, web-regression.")
+            raise typer.Exit(2)
+        if not use_profile or login or preflight:
+            typer.echo("--suite requires --use-profile and cannot be combined with --login or --preflight.")
+            raise typer.Exit(2)
 
     run_dir = RunStore(Path("runs") / "web").create_run()
     steps: list[dict[str, Any]] = []
@@ -196,6 +223,8 @@ def web(
                         }
                         if use_profile and not preflight:
                             profile_options["smoke"] = True
+                        if suite is not None:
+                            profile_options["suite"] = suite
                         profile_run = run_beta_profile(**profile_options)
                     else:
                         profile_run = run_beta(
@@ -229,7 +258,9 @@ def web(
                 exit_code = 1
             else:
                 required = (
-                    ["session"] if preflight or login else ["session", "upload", "review", "chat"]
+                    ["session"] if preflight or login else _SUITES.get(
+                        suite, ("web_upload_review_chat", ["session", "upload", "review", "chat"])
+                    )[1]
                 )
                 if [(step["name"], step["status"]) for step in steps] != [
                     (name, "passed") for name in required
@@ -241,7 +272,9 @@ def web(
     report = {
         "schema_version": 1,
         "scenario": (
-            "web_login" if login else "web_preflight" if preflight else "web_upload_review_chat"
+            "web_login" if login else "web_preflight" if preflight else {
+                suite: metadata[0] for suite, metadata in _SUITES.items()
+            }.get(suite, "web_upload_review_chat")
         ),
         "overall_status": overall,
         "steps": steps,

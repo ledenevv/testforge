@@ -132,3 +132,49 @@
 - One authorized full smoke passed in the agreed beta window: `runs/web/run-20261203-174516/result.json` and `agent-actions.jsonl`; schema v1, overall `passed`, native exit 0. Timings: session 1 405 ms, upload 37 062 ms, review 125 ms, chat 7 906 ms.
 - The run used one synthetic `lab_report_001_biochem_normal.pdf` and one question; ALT 25 and disclaimer checks passed. No reset. The CLI received `E2E_EXPECTED_ACCOUNT_ID` through process environment, sourced privately from gitignored `implementation/.env`; the value is not recorded here.
 - This verifies the live CLI milestone; repeatability across two CLI runs was not checked. The earlier `run-20261203-173448` remains blocked before beta requests or writes. 57 local Web tests passed. Telegram is deferred; W7 remains separate.
+
+## Web W7 · 2026-12-04
+
+- W7 принят. Владелец утвердил один штатный Web smoke и два новых последовательных прогона CLI с сохранённым профилем. Использован выделенный Windows-профиль TestForge с проверкой ожидаемого аккаунта перед записью. В песочнице `LOCALAPPDATA` указывает на другой каталог, поэтому требовался разрешённый доступ к штатному профилю и beta.
+- `python -B -m testforge.cli web --target beta --use-profile` завершился с exit 0 в обоих прогонах. Отчёты и журналы в `runs/web/run-20261204-102001/` и `runs/web/run-20261204-102117/`. Проверены четыре фазы, ALT 25 и дисклеймер. Отдельные запуски Chromium не пересекались. Использовалась одинаковая синтетическая фикстура. Серия подтверждает повторяемость команды, а источник данных из конкретной копии PDF остаётся неподтверждённым. Reset не выполнялся.
+- Локально 57 тестов прошли за 5.63 с с разрешённым Windows loopback для asyncio. Команда и границы проверки в [HANDOFF.md](HANDOFF.md) и [Web-плане](docs/superpowers/plans/2026-12-02-web-autotests.md#w7--критичный-web-beta-smoke).
+- Ветка `codex/ask-toby-web-e2e`, HEAD `6b7936d`. W7 изменил документацию и создал два ignored live-отчёта с журналами. Коммита и публикации не было. W8 отдельно утверждён как ручной smoke на beta после подтверждённой выкладки; детали и текущие блокеры записаны ниже. Telegram отложен.
+
+## W8 handoff · 2026-12-04
+
+- В существующем checkout `implementation/` подтверждены ветка `codex/ask-toby-web-e2e`, HEAD и локальный `origin/master` `6b7936d902e2f5302a505011ae16aabd3eab4ffe`; удалённая ветка в W8 не сверялась. W7 отчёты `102001` и `102117` прочитаны: schema v1, overall passed, все четыре фазы прошли, журналы на месте. W7 повторно не запускался.
+- Владелец утвердил ручной W8 на beta после подтверждённого деплоя Ask-Toby; приложение развёртывается на другом хосте. Окно и выделенный аккаунт были свободны на момент проверки; при возобновлении позже проверить их доступность заново. GitHub deployments показывает Vercel Preview/Production, без beta confirmation; `staging.md` документирует web и API отдельно на VPS. Beta health endpoint вернул `status: ok`, версии нет. GitHub-коннектор к репозиторию вернул 404. Сведений о конкретной выкладке пока нет, ожидается ответ владельца Ask-Toby; его подтверждение со временем/записью достаточно, SHA — при наличии. Локально подтверждены профиль, синтетическая фикстура и настройка ожидаемого аккаунта; значение не раскрывать. W8 smoke не начинался. Первый предложенный прогон: штатный CLI на текущем Windows-хосте с существующим профилем, сохранить exit code, `result.json` и `agent-actions.jsonl`, привязав к деплою. Один прогон — предложение для первого smoke, не постоянное число на релизы. Автоматизация и запуск на хосте деплоя не утверждены. W7 не является результатом W8.
+
+## Расширение Web E2E · 2026-12-04
+
+- Владелец поручил реализовать пункты «Документы и показатели» и «Web-регрессия». Новые команды `web --target beta --use-profile --suite documents-markers` и `web --target beta --use-profile --suite web-regression` описаны в [плане](docs/superpowers/plans/2026-12-04-ask-toby-web-suites.md) и [runbook](docs/ASK_TOBY_WEB_BETA.md#сьюты-документов-показателей-и-web-регрессии).
+- Сьют документов связывает идентификатор новой загрузки с подборкой, архивом и видимой историей АЛТ 58 от 05.11.2026. Сьют Web-регрессии проверяет историю, переключение на синтетического близкого и обратно, анкету и память без сохранения правок. Контракты сверены с исходниками Ask-Toby в `refactor`. Живую совместимость проверить на beta. W8 остаётся отдельной проверкой.
+- Владелец задал порядок отдельных промптов: `E2E-01` планирование, `E2E-02` сверка существующего черновика и правка плана, `E2E-03` реализация. Для продолжения использовать [новый план](docs/superpowers/plans/2026-12-04-ask-toby-web-e2e-plan.md) и точку продолжения в `HANDOFF.md`. В сессии планирования код и тесты остались в рабочем дереве, свежего прогона не было.
+
+## E2E-02 сверка · 2026-12-04
+
+- Сверка завершена. Ветка `codex/ask-toby-web-e2e`; HEAD и локальный `origin/master` `6b7936d902e2f5302a505011ae16aabd3eab4ffe`; Ask-Toby refactor `4a21ef80e46b9afaed30efd27406bb935222750b`.
+- CLI help показал `--suite`. Целевой набор pytest: exit 1, 92 passed, 4 failed в regression unit doubles. Beta live и Chromium не запускались.
+- E2E-03: исправить doubles/тесты R1–R3, проверить D1–D3 gaps и I1 журнал фаз/статусы по плану. Сохранить account guard/lock, schema v1, W7. Live запись требует синтетических данных и согласованного окна.
+
+## E2E-03 локальная реализация · 2026-12-04
+
+- Реализованы D1–D3, R1–R3, I1–I2 в текущем незакоммиченном checkout на HEAD `6b7936d902e2f5302a505011ae16aabd3eab4ffe`. Подробности и следующий шаг — в `HANDOFF.md`.
+- Финальный целевой набор из шести unit-файлов и трёх browser-модулей: 117 passed за 18.41 с (111 unit и 6 browser), exit 0. `web --help` показал `--suite`; `git diff --check` прошёл. Подробности и различие между финальным целевым набором и полным прогоном см. в `HANDOFF.md`.
+- D1 сверяет batch ID до перехода, затем ждёт exact `Резюме`; D2/D3 связывают архив, review, ALT, дату и document ID. R2 проходит возврат к «Я»; R1/R3 покрывают ошибки, загрузку и отмену без записи. I1 сохраняет schema v1 и phase-scoped journal IDs; I2 сохраняет W7.
+- Полный локальный прогон: 728 passed, 1 skipped за 211.07 с, exit 0; он использовал предыдущий интегрированный снимок. Необязательный MCP observer пропущен по условию проекта, так как `TESTFORGE_PLAYWRIGHT_MCP_CLI` не задан.
+- Live suites на beta не запускались. Для живой приёмки нужно отдельно согласовать окно записи и подтвердить выделенный синтетический аккаунт и подготовленного синтетического близкого. W8 остаётся отдельной задачей после подтверждения выкладки.
+
+## E2E-03 на beta · 2026-12-04
+
+- Сохранённая сессия действовала. `web-regression` прошёл полностью (`run-20261204-153344`).
+- `documents-markers` прошёл до фазы `markers` и остановился на неоднозначном локаторе трёх списков показателей (`run-20261204-153401`, `MARKERS_FAILED`). После исправления проверка АЛТ 58, даты и ссылки на документ прошла на уже загруженном PDF. Для единого зелёного отчёта нужен полный прогон с новой загрузкой в согласованное окно. [Результаты](HANDOFF.md#приёмка-e2e-03-на-beta--2026-12-04)
+
+## TestForge Web UI — передача · 2026-12-04
+
+- Утверждён только план: [шесть этапов Web UI](docs/superpowers/plans/2026-12-04-testforge-web-ui.md). Код интерфейса не реализован; текущая сессия не запускала тесты, браузер или Ask-Toby live. Предыдущая проверка плана была только `git diff --check` для документа.
+- Объём: dashboard; продукты по HTTP(S) URL; привязка совместимых suite/profile; просмотр suites/tests; запуск полного набора либо отдельного YAML test; статус, длительности и безопасный journal; история и ручной повтор; AI-настройки provider/model/API URL как заглушка без credential storage и вызовов.
+- Решение: локальный FastAPI/Jinja, SQLite, один Uvicorn worker и один сериализованный worker; общий синхронный execution entry для UI и CLI. Beta fixed suites W7, `documents-markers`, `web-regression` запускаются только целиком; YAML-suite допускает выбор `test_id`. Generic артефакт `suite-result.json`, beta `result.json`. AI не участвует в run.
+- Начинать только по отдельному запросу и только с этапа 1: `testforge ui` на loopback, пустой dashboard, CLI parity и offline TestClient gate; live/browser Ask-Toby не нужен.
+- Локальная сверка 2026-12-04: branch `codex/ask-toby-web-e2e`; HEAD и локальный `origin/master` — `6b7936d902e2f5302a505011ae16aabd3eab4ffe`; удалённую ветку не опрашивали. Рабочее дерево содержит чужие незакоммиченные и untracked изменения: сначала `git status --short --branch` из `implementation/`, затем сохранить всё без reset/clean/revert.
+- Историческая beta-приёмка: W7 имеет два успешных последовательных прогона; E2E-03 `web-regression` прошёл, первый полный `documents-markers` остался failed (`MARKERS_FAILED`), отдельная read-only проверка исправленной фазы не меняет полный отчёт. W8 остаётся отдельно pending подтверждения deployment. Reset не выполнялся. Новая запись Ask-Toby — только на синтетическом аккаунте и в заново согласованное окно. Подробности и артефакты — в beta-секциях `HANDOFF.md`.

@@ -13,9 +13,50 @@ from testforge.web_beta import (
     BetaRunError,
     _BrowserGuard,
     _matches_expected_alt,
+    _extract_uploaded_document_id,
     run_beta,
     run_beta_profile,
 )
+
+
+@pytest.mark.parametrize("document_id", ["doc-42", "opaque_ID-7"])
+def test_documents_upload_response_extracts_opaque_id(document_id):
+    response = _SmokeResponse(
+        {"data": {"document": {"id": document_id}}},
+        201,
+        url="https://beta.asktoby.pro/v1/batches/batch-1/files",
+    )
+
+    assert _run_without_event_loop(_extract_uploaded_document_id(response)) == (document_id, "batch-1")
+
+
+@pytest.mark.parametrize(
+    ("payload", "status", "url"),
+    [
+        ({"data": {"document": {"id": "bad/id"}}}, 201, "https://beta.asktoby.pro/v1/batches/batch-1/files"),
+        ({"data": {"document": {"id": "doc-1"}}}, 500, "https://beta.asktoby.pro/v1/batches/batch-1/files"),
+        ({"data": None}, 201, "https://beta.asktoby.pro/v1/batches/batch-1/files"),
+        ({"data": []}, 201, "https://beta.asktoby.pro/v1/batches/batch-1/files"),
+        ({"data": {"document": {"id": "doc-1"}}}, 201, "https://beta.asktoby.pro/v1/batches/batch-1/other"),
+    ],
+)
+def test_documents_upload_response_rejects_bad_response_contract(payload, status, url):
+    response = _SmokeResponse(payload, status, url=url)
+    with pytest.raises(BetaRunError) as error:
+        _run_without_event_loop(_extract_uploaded_document_id(response))
+
+    assert error.value.code == "UPLOAD_RESPONSE_INVALID"
+    assert error.value.blocked is False
+
+
+def test_documents_review_must_match_uploaded_batch():
+    from testforge.web_beta import _validate_review_identity
+
+    with pytest.raises(BetaRunError) as error:
+        _validate_review_identity("https://beta.asktoby.pro/reviews/old-review", "new-batch")
+
+    assert error.value.code == "REVIEW_IDENTITY_MISMATCH"
+    assert error.value.blocked is False
 
 
 class _Response:
@@ -335,6 +376,16 @@ class _SmokePage(_Page):
         )
 
 
+class _DocumentsPage(_SmokePage):
+    def expect_response(self, predicate):
+        response = _SmokeResponse(
+            {"data": {"document": {"id": "doc-42"}}}, 201,
+            url="https://beta.asktoby.pro/v1/batches/review-1/files",
+        )
+        assert predicate(response)
+        return _ResponseWait(response)
+
+
 QUESTION = "Какое значение АЛТ в анализе от 15.10.2026?"
 
 
@@ -378,6 +429,225 @@ def _install_profile_smoke(
 
     context.new_page = new_page
     return context, browser, page
+
+
+def test_documents_suite_wires_upload_identity_to_archive_and_markers(tmp_path, monkeypatch):
+    from testforge import web_beta
+    from testforge import web_beta_documents
+
+    context, browser, _ = _install_profile_smoke(tmp_path, monkeypatch)
+    page = _DocumentsPage(new_answer="unused")
+    context.new_page = lambda: _async_page(page)
+    monkeypatch.setattr(web_beta._BrowserGuard, "attach", lambda *_: _async_noop())
+    calls = []
+    async def check_archive(actual_page, *, base_url, review_url, document_id):
+        calls.append(("archive", actual_page, base_url, review_url, document_id))
+
+    async def check_markers(actual_page, *, base_url, document_id):
+        calls.append(("markers", actual_page, base_url, document_id))
+
+    async def check_review_ready(actual_page):
+        calls.append(("review_ready", actual_page))
+
+    monkeypatch.setattr(web_beta_documents, "check_archive", check_archive)
+    monkeypatch.setattr(web_beta_documents, "check_markers", check_markers)
+    monkeypatch.setattr(web_beta_documents, "check_review_ready", check_review_ready)
+    async def no_loop_wait_for(awaitable, timeout):
+        return await awaitable
+    monkeypatch.setattr(web_beta.asyncio, "wait_for", no_loop_wait_for)
+    records = []
+    run_dir = tmp_path / "run-documents"
+    run_dir.mkdir()
+    journal = AgentActionJournal(run_dir, "web")
+
+    _run_without_event_loop(run_beta(
+        cookie=None, expected_account_id="acct-7", preflight=False,
+        record=lambda *row: records.append(row), profile=True, suite="documents-markers",
+        journal=journal,
+    ))
+
+    assert [row[0] for row in records] == ["session", "upload", "review", "archive", "markers"]
+    assert page.selected_file.endswith("lab_report_004_mixed_flags.pdf")
+    assert calls == [
+        ("review_ready", page),
+        ("archive", page, "https://beta.asktoby.pro", "https://beta.asktoby.pro/reviews/review-1", "doc-42"),
+        ("markers", page, "https://beta.asktoby.pro", "doc-42"),
+    ]
+    terminal_rows = [json.loads(line) for line in journal.path.read_text().splitlines()[1::2]]
+    assert {row["test_id"] for row in terminal_rows} == {
+        "web-beta-session", "web-beta-upload", "web-beta-review",
+        "web-beta-archive", "web-beta-markers",
+    }
+
+
+def test_documents_suite_rejects_stale_review_before_clicking(tmp_path, monkeypatch):
+    from testforge import web_beta
+
+    context, browser, _ = _install_profile_smoke(tmp_path, monkeypatch)
+    page = _DocumentsPage(new_answer="unused")
+    context.new_page = lambda: _async_page(page)
+    monkeypatch.setattr(web_beta._BrowserGuard, "attach", lambda *_: _async_noop())
+    monkeypatch.setattr(web_beta.asyncio, "wait_for", lambda awaitable, timeout: awaitable)
+    original_get_attribute = _SmokeLocator.get_attribute
+
+    async def stale_review_href(locator, name):
+        if locator.kind == "review_link" and name == "href":
+            return "/reviews/old-batch"
+        return await original_get_attribute(locator, name)
+
+    monkeypatch.setattr(_SmokeLocator, "get_attribute", stale_review_href)
+    records = []
+    run_dir = tmp_path / "run-stale"
+    run_dir.mkdir()
+    journal = AgentActionJournal(run_dir, "web")
+
+    with pytest.raises(BetaRunError) as error:
+        _run_without_event_loop(run_beta(
+            cookie=None, expected_account_id="acct-7", preflight=False,
+            record=lambda *row: records.append(row), profile=True,
+            suite="documents-markers", journal=journal,
+        ))
+
+    assert error.value.code == "REVIEW_IDENTITY_MISMATCH"
+    assert [row[:2] for row in records] == [
+        ("session", "passed"), ("upload", "passed"), ("review", "failed")
+    ]
+    assert page.visited == ["https://beta.asktoby.pro/documents/upload"]
+    journal_rows = [json.loads(line) for line in journal.path.read_text().splitlines()]
+    assert any(
+        row["status"] == "failed" and row.get("error_code") == "REVIEW_IDENTITY_MISMATCH"
+        for row in journal_rows
+    )
+    assert any(
+        row["test_id"] == "web-beta-review" and row.get("error_code") == "REVIEW_IDENTITY_MISMATCH"
+        for row in journal_rows
+    )
+
+
+def test_documents_suite_review_readiness_failure_is_journaled(tmp_path, monkeypatch):
+    from testforge import web_beta
+    from testforge import web_beta_documents
+
+    context, browser, _ = _install_profile_smoke(tmp_path, monkeypatch)
+    page = _DocumentsPage(new_answer="unused")
+    context.new_page = lambda: _async_page(page)
+    monkeypatch.setattr(web_beta._BrowserGuard, "attach", lambda *_: _async_noop())
+    monkeypatch.setattr(web_beta.asyncio, "wait_for", lambda awaitable, timeout: awaitable)
+    async def check_review_ready(_page):
+        raise ValueError("review content incomplete")
+
+    monkeypatch.setattr(web_beta_documents, "check_review_ready", check_review_ready)
+    run_dir = tmp_path / "run-not-ready"
+    run_dir.mkdir()
+    journal = AgentActionJournal(run_dir, "web")
+    records = []
+
+    with pytest.raises(BetaRunError) as error:
+        _run_without_event_loop(run_beta(
+            cookie=None, expected_account_id="acct-7", preflight=False,
+            record=lambda *row: records.append(row), profile=True,
+            suite="documents-markers", journal=journal,
+        ))
+
+    assert error.value.code == "REVIEW_FAILED"
+    assert [row[:2] for row in records] == [
+        ("session", "passed"), ("upload", "passed"), ("review", "failed")
+    ]
+    journal_rows = [json.loads(line) for line in journal.path.read_text().splitlines()]
+    assert any(row["status"] == "failed" and row.get("error_code") == "REVIEW_FAILED"
+               for row in journal_rows)
+
+
+async def _async_page(page):
+    return page
+
+
+def test_web_regression_suite_runs_checks_without_writing(tmp_path, monkeypatch):
+    from testforge import web_beta
+    import testforge
+
+    context, browser, page = _install_profile_smoke(tmp_path, monkeypatch)
+    monkeypatch.setattr(web_beta._BrowserGuard, "attach", lambda *_: _async_noop())
+    async def no_loop_wait_for(awaitable, timeout):
+        return await awaitable
+    monkeypatch.setattr(web_beta.asyncio, "wait_for", no_loop_wait_for)
+    calls = []
+    regression_module = ModuleType("testforge.web_beta_regression")
+
+    async def check(name, actual_page, *, base_url):
+        calls.append((name, actual_page, base_url))
+        return True
+
+    regression_module.check_chat_history = lambda page, **kwargs: check("chat_history", page, **kwargs)
+    regression_module.check_family = lambda page, **kwargs: check("family", page, **kwargs)
+    regression_module.check_profile_memory = lambda page, **kwargs: check("profile_memory", page, **kwargs)
+    monkeypatch.setitem(sys.modules, "testforge.web_beta_regression", regression_module)
+    monkeypatch.setattr(testforge, "web_beta_regression", regression_module, raising=False)
+    records = []
+    run_dir = tmp_path / "run-regression"
+    run_dir.mkdir()
+    journal = AgentActionJournal(run_dir, "web")
+
+    _run_without_event_loop(run_beta(
+        cookie=None, expected_account_id="acct-7", preflight=False,
+        record=lambda *row: records.append(row), profile=True, suite="web-regression",
+        journal=journal,
+    ))
+
+    assert [row[0] for row in records] == ["session", "chat_history", "family", "profile_memory"]
+    assert [row[0] for row in calls] == ["chat_history", "family", "profile_memory"]
+    assert all(call[1] is page and call[2] == "https://beta.asktoby.pro" for call in calls)
+    assert page.visited == []
+    terminal_rows = [json.loads(line) for line in journal.path.read_text().splitlines()[1::2]]
+    assert {row["test_id"] for row in terminal_rows} == {
+        "web-beta-session", "web-beta-chat_history", "web-beta-family",
+        "web-beta-profile_memory",
+    }
+
+
+def test_web_regression_family_unavailable_records_one_blocked_phase(tmp_path, monkeypatch):
+    from testforge import web_beta
+    import testforge
+
+    context, browser, page = _install_profile_smoke(tmp_path, monkeypatch)
+    monkeypatch.setattr(web_beta._BrowserGuard, "attach", lambda *_: _async_noop())
+    monkeypatch.setattr(web_beta.asyncio, "wait_for", lambda awaitable, timeout: awaitable)
+    regression_module = ModuleType("testforge.web_beta_regression")
+
+    async def passed(_page, *, base_url):
+        return True
+
+    async def family_missing(_page, *, base_url):
+        return False
+
+    regression_module.check_chat_history = passed
+    regression_module.check_family = family_missing
+    regression_module.check_profile_memory = passed
+    monkeypatch.setitem(sys.modules, "testforge.web_beta_regression", regression_module)
+    monkeypatch.setattr(testforge, "web_beta_regression", regression_module, raising=False)
+    records = []
+    run_dir = tmp_path / "run-family-blocked"
+    run_dir.mkdir()
+    journal = AgentActionJournal(run_dir, "web")
+
+    with pytest.raises(BetaRunError) as error:
+        _run_without_event_loop(run_beta(
+            cookie=None, expected_account_id="acct-7", preflight=False,
+            record=lambda *row: records.append(row), profile=True,
+            suite="web-regression", journal=journal,
+        ))
+
+    assert error.value.code == "REGRESSION_FAMILY_UNAVAILABLE"
+    assert error.value.blocked is True
+    assert [row[:2] for row in records] == [
+        ("session", "passed"), ("chat_history", "passed"), ("family", "blocked")
+    ]
+    terminal_rows = [json.loads(line) for line in journal.path.read_text().splitlines()[1::2]]
+    assert [row["test_id"] for row in terminal_rows] == [
+        "web-beta-session", "web-beta-chat_history", "web-beta-family"
+    ]
+    assert terminal_rows[-1]["status"] == "blocked"
+    assert terminal_rows[-1]["error_code"] == "REGRESSION_FAMILY_UNAVAILABLE"
 
 
 def _run_without_event_loop(coroutine: Any) -> Any:
@@ -646,11 +916,14 @@ def test_other_account_proceeds_and_releases_lock_after_error(tmp_path, monkeypa
 def test_profile_smoke_reuses_persistent_session_and_completes_upload_review_chat(tmp_path, monkeypatch):
     context, browser, page = _install_profile_smoke(tmp_path, monkeypatch)
     events = []
+    run_dir = tmp_path / "run-w7"
+    run_dir.mkdir()
+    journal = AgentActionJournal(run_dir, "web")
 
     asyncio.run(
         run_beta_profile(
             expected_account_id="acct-7", login=False, smoke=True,
-            record=lambda *event: events.append(event),
+            record=lambda *event: events.append(event), journal=journal,
         )
     )
 
@@ -674,6 +947,15 @@ def test_profile_smoke_reuses_persistent_session_and_completes_upload_review_cha
         ("session", "passed"), ("upload", "passed"),
         ("review", "passed"), ("chat", "passed"),
     ]
+    journal_actions = [
+        json.loads(line)["action_type"] for line in journal.path.read_text().splitlines()
+    ]
+    assert "check_answer" in journal_actions
+    assert "assert_disclaimer" in journal_actions
+    assert all(
+        json.loads(line).get("test_id") == "web-beta"
+        for line in journal.path.read_text().splitlines()
+    )
     assert context.closed and browser.closed is False
     from testforge.account_lock import hold_test_account
     with hold_test_account("acct-7"):
