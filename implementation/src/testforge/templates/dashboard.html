@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ title }}</title>
+  </head>
+  <body>
+    <main>
+      <h1>TestForge</h1>
+      <nav aria-label="Projects">
+        <a href="{{ request.url_for('new_project') }}">Add project</a>
+      </nav>
+      {% if projects %}
+      <ul>
+        {% for project in projects %}
+        <li>
+          <a href="{{ request.url_for('project_detail', project_id=project.id) }}">{{ project.name }}</a>
+          <span>{{ project.origin }}{{ project.start_path }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p>No projects yet.</p>
+      {% endif %}
+    </main>
+  </body>
+</html>

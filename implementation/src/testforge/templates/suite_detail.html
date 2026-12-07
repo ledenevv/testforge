@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Suite · TestForge</title>
+  </head>
+  <body>
+    <main>
+      <nav><a href="{{ request.url_for('project_detail', project_id=project.id) }}">{{ project.name }}</a></nav>
+      {% if error %}<h1>Suite unavailable</h1><p role="alert">{{ error }}</p>
+      {% else %}
+      <h1>{{ selection.title }}</h1>
+      <p>Profile: {{ selection.profile_id }} · {{ 'configured' if selection.kind == 'yaml' else 'unknown' }}</p>
+      {% if selection.kind == 'beta' %}
+      <section aria-label="Beta profile readiness">
+        <p>Profile readiness: <span id="profile-readiness">{{ readiness.status }}</span></p>
+        {% if readiness.active %}<p>A profile operation is active. Refresh to see its result.</p>{% endif %}
+        {% if readiness.reason %}<p>{{ readiness.reason }}</p>{% endif %}
+        {% if readiness.checked_at %}<p>Checked at <time>{{ readiness.checked_at }}</time>. This is a past check; the session may expire.</p>{% endif %}
+        <p>Readiness is unknown after an application restart until an explicit check. Every beta run checks identity again.</p>
+        <p>Manual login opens the target's browser. Enter credentials only there.</p>
+        {% for operation, label in [('login', 'Manual login'), ('preflight', 'Check session')] %}
+        <form method="post" action="{{ request.url_for('profile_operation', project_id=project.id, suite_id=selection.suite_id, profile_id=selection.profile_id, operation=operation) }}">
+          <input type="hidden" name="csrf_token" value="{{ request.app.state.csrf_token }}">
+          <button type="submit">{{ label }}</button>
+        </form>
+        {% endfor %}
+      </section>
+      {% endif %}
+      {% if selection.kind == 'yaml' %}
+      <form method="get">
+        <p><label for="test_id">Preview selection</label>
+          <select id="test_id" name="test_id">
+            <option value="">Whole suite</option>
+            {% for test in selection.suite.tests %}
+            <option value="{{ test.id }}"{% if selection.test_id == test.id %} selected{% endif %}>{{ test.id }}</option>
+            {% endfor %}
+          </select>
+        </p>
+        <button type="submit">View selection</button>
+      </form>
+      {% else %}<p>Fixed beta suite: whole suite only.</p>{% endif %}
+      {% for test in selection.tests %}
+      <section>
+        <h2>{{ test.title }}</h2>
+        <p>{{ test.id }}</p>
+        <ol>{% for step in test.steps %}<li>{{ step }}</li>{% endfor %}</ol>
+      </section>
+      {% endfor %}
+      <form method="post" action="{{ request.url_for('start_run', project_id=project.id, suite_id=selection.suite_id, profile_id=selection.profile_id) }}">
+        <input type="hidden" name="csrf_token" value="{{ request.app.state.csrf_token }}">
+        {% if selection.test_id %}<input type="hidden" name="test_id" value="{{ selection.test_id }}">{% endif %}
+        {% if selection.requires_write_confirmation %}
+        <p><label><input type="checkbox" name="write_confirmation" value="yes" required>
+          I confirm the approved write window and dedicated synthetic account.</label></p>
+        {% endif %}
+        <button type="submit">{{ 'Run selected test' if selection.test_id else 'Run suite' }}</button>
+      </form>
+      {% endif %}
+    </main>
+  </body>
+</html>

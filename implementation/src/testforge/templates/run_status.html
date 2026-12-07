@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Run status · TestForge</title>
+    {% if run.status in ['queued', 'running'] %}<meta http-equiv="refresh" content="3">{% endif %}
+  </head>
+  <body>
+    <main>
+      <nav><a href="{{ request.url_for('project_detail', project_id=run.snapshot.project.id) }}">{{ run.snapshot.project.name }}</a></nav>
+      <h1>{{ run.snapshot.suite_title }}</h1>
+      {% if run.snapshot.test_id %}<p>Test: {{ run.snapshot.test_id }}</p>{% endif %}
+      <p>Run: {{ run.artifact_id }}</p>
+      <p>Status: <span id="run-status">{{ run.status }}</span></p>
+      {% if details.duration_ms is not none %}<p>Duration: {{ details.duration_ms }} ms</p>{% endif %}
+      {% if details.reason %}<p>Reason: {{ details.reason }}</p>{% endif %}
+      {% if run.status in ['queued', 'running'] %}
+      <p><a href="{{ request.url_for('run_status', artifact_id=run.artifact_id) }}">Refresh status</a></p>
+      {% endif %}
+      {% if details.report_error %}
+      <p role="alert">Report unavailable: {{ details.report_error }}</p>
+      {% elif details.report_status %}
+      <p>Verified report status: {{ details.report_status }}</p>
+      <h2>Tests and steps</h2>
+      <ol>
+        {% for step in details.steps %}
+        <li>{{ step.label }} · {{ step.status }} · {{ step.duration_ms }} ms{% if step.code %} · {{ step.code }}{% endif %}</li>
+        {% endfor %}
+      </ol>
+      {% endif %}
+      {% if details.journal_error %}
+      <p>Action journal unavailable: {{ details.journal_error }}</p>
+      {% elif details.actions %}
+      <h2>Actions</h2>
+      <ul>
+        {% for action in details.actions %}
+        <li>{% if action.test_id %}{{ action.test_id }}{% endif %}{% if action.step %} step {{ action.step }}{% endif %} · {{ action.action_type }} · {{ action.status }} · {{ action.duration_ms }} ms{% if action.code %} · {{ action.code }}{% endif %}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      {% if repeat_error %}<p role="alert">{{ repeat_error }}</p>{% endif %}
+      {% if repeat_unavailable %}
+      <p role="alert">Repeat unavailable: {{ repeat_unavailable }}</p>
+      {% if repeat_fallback %}
+      <p>Current whole suite: {{ repeat_fallback.title }}</p>
+      <p>Current suite SHA-256: <code>{{ repeat_fallback_sha256 }}</code></p>
+      {% endif %}
+      {% if repeat_choose_url %}
+      <p><a href="{{ repeat_choose_url }}">{{ 'Choose a test in the current suite' if repeat_fallback else 'Choose an attached current suite' }}</a></p>
+      {% endif %}
+      {% elif repeat_selection %}
+      <section aria-labelledby="repeat-title">
+        <h2 id="repeat-title">Repeat run</h2>
+        <p>Current selection: {{ repeat_selection.title }}</p>
+        {% if repeat_selection.kind == 'yaml' %}
+        {% if repeat_selection.test_id %}<p>Test: {{ repeat_selection.test_id }}</p>{% else %}<p>Whole suite</p>{% endif %}
+        <p>Current suite SHA-256: <code>{{ repeat_sha256 }}</code></p>
+        {% else %}
+        <p>Fixed beta suite. Only the current version is available.</p>
+        {% endif %}
+        <form method="post" action="{{ request.url_for('repeat_run', artifact_id=run.artifact_id) }}">
+          <input type="hidden" name="csrf_token" value="{{ request.app.state.csrf_token }}">
+          {% if repeat_selection.kind == 'yaml' %}
+          <input type="hidden" name="suite_sha256" value="{{ repeat_sha256 }}">
+          {% if repeat_exact_available %}
+          <p><label><input type="radio" name="mode" value="exact" required>
+            Repeat the original suite version.</label></p>
+          {% endif %}
+          <p><label><input type="radio" name="mode" value="current" required>
+            Choose the current suite version shown above.</label></p>
+          {% else %}
+          <input type="hidden" name="mode" value="current">
+          {% if repeat_selection.requires_write_confirmation %}
+          <p><label><input type="checkbox" name="write_confirmation" value="yes" required>
+            I confirm the approved write window and dedicated synthetic account.</label></p>
+          {% endif %}
+          {% if repeat_state_check %}
+          <p><label><input type="checkbox" name="state_checked" value="yes" required>
+            I checked the beta account state before repeating this write run.</label></p>
+          {% endif %}
+          {% endif %}
+          <button type="submit">Repeat run</button>
+        </form>
+      </section>
+      {% endif %}
+    </main>
+  </body>
+</html>

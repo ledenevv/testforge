@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ run.snapshot.suite_title }} · TestForge</title>
+  </head>
+  <body>
+    <main>
+      <nav><a href="{{ request.url_for('project_detail', project_id=run.snapshot.project.id) }}">{{ run.snapshot.project.name }}</a></nav>
+      <h1>{{ run.snapshot.suite_title }}</h1>
+      <p>Operation status: <span id="run-status">{{ run.status }}</span></p>
+      {% if reason %}<p>{{ reason }}</p>{% endif %}
+      <p>Current profile readiness: <span id="profile-readiness">{{ readiness.status }}</span></p>
+      {% if readiness.checked_at %}<p>Checked at <time>{{ readiness.checked_at }}</time>. The session may expire after this check.</p>{% endif %}
+      <p>Readiness is unknown after restart until an explicit check. Refresh this page for operation status.</p>
+      {% if run.finished_at %}<p>Operation finished at <time>{{ run.finished_at }}</time>.</p>{% endif %}
+      <p>This profile operation is separate from suite results. Choose a new explicit operation from the attached beta suite.</p>
+    </main>
+  </body>
+</html>

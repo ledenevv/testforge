@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Add project · TestForge</title>
+  </head>
+  <body>
+    <main>
+      <nav aria-label="Projects"><a href="{{ request.url_for('dashboard') }}">All projects</a></nav>
+      <h1>Add project</h1>
+      {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+      <form method="post" action="{{ request.url_for('create_project') }}">
+        <input type="hidden" name="csrf_token" value="{{ request.app.state.csrf_token }}">
+        <p><label for="name">Project name</label> <input id="name" name="name" required></p>
+        <p><label for="url">HTTP(S) URL</label> <input id="url" name="url" type="url" required aria-describedby="url-help"></p>
+        <p id="url-help">Use a URL without credentials, query, or fragment. The start path is saved separately.</p>
+        <p>Saving a project does not contact the site, attach a suite, or run tests.</p>
+        <button type="submit">Save project</button>
+      </form>
+    </main>
+  </body>
+</html>

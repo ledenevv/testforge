@@ -1,5 +1,7 @@
 # TestForge
 
+For the current Windows workspace, start with the [local Web quick start](implementation/README.md#local-web-quick-start). The package lives in `implementation/` and the Web demo uses `config/web/profiles/demo.yml` and `fixtures/web/` from this directory. The Telegram examples below describe the original workflow. Several of those CLI commands are still stubs.
+
 E2E testing framework for [ask-toby](https://github.com/LedenevS/ask-toby) Telegram bot.
 
 **TestForge** validates ask-toby's multi-tier LLM pipeline (vision extraction → LOINC normalization → distillation → interpretation) through black-box Telegram Bot API testing. Includes schema validation, compliance checks (disclaimer, forbidden phrases), LLM-as-judge quality scoring (Russian language), cost tracking, and performance metrics.

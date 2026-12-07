@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ project.name }} · TestForge</title>
+  </head>
+  <body>
+    <main>
+      <nav aria-label="Projects"><a href="{{ request.url_for('dashboard') }}">All projects</a></nav>
+      <h1>{{ project.name }}</h1>
+      <dl>
+        <dt>Origin</dt><dd>{{ project.origin }}</dd>
+        <dt>Start path</dt><dd>{{ project.start_path }}</dd>
+      </dl>
+      <p>Saving a project does not contact the site, attach a suite, or run tests.</p>
+      {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+      <form method="post" action="{{ request.url_for('rename_project', project_id=project.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ request.app.state.csrf_token }}">
+        <p><label for="name">Project name</label> <input id="name" name="name" value="{{ project.name }}" required></p>
+        <button type="submit">Rename project</button>
+      </form>
+      <h2>Attached suites</h2>
+      <ul>
+        {% for attachment in attachments %}
+        <li><a href="{{ request.url_for('suite_detail', project_id=project.id, suite_id=attachment.suite_id, profile_id=attachment.profile_id) }}">{{ attachment.suite_id }} · {{ attachment.profile_id }}</a></li>
+        {% else %}<li>No suites attached.</li>{% endfor %}
+      </ul>
+      <h2>Run history</h2>
+      <ul>
+        {% for item in runs %}
+        <li>
+          <a href="{{ request.url_for('run_status', artifact_id=item.record.artifact_id) }}">{{ item.record.snapshot.suite_title }} · {{ item.record.artifact_id }}</a>
+          <span>{{ item.record.status }}</span>
+          <time datetime="{{ item.record.created_at }}">{{ item.record.created_at }}</time>
+          {% if item.duration_ms is not none %}<span>{{ item.duration_ms }} ms</span>{% endif %}
+          {% if item.reason %}<span>{{ item.reason }}</span>{% endif %}
+        </li>
+        {% else %}<li>No runs yet.</li>{% endfor %}
+      </ul>
+      <h2>Attach a catalog suite</h2>
+      <p>Profile configuration does not confirm sign-in or readiness. Viewing and attaching do not contact the site.</p>
+      <form method="post" action="{{ request.url_for('attach_suite', project_id=project.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ request.app.state.csrf_token }}">
+        <p><label for="suite_id">Suite</label>
+          <select id="suite_id" name="suite_id" required>
+            {% for suite in suites %}<option value="{{ suite.id }}">{{ suite.title }}</option>{% endfor %}
+          </select>
+        </p>
+        <p><label for="profile_id">Profile</label>
+          <select id="profile_id" name="profile_id" required>
+            {% for profile in profiles %}<option value="{{ profile.id }}">{{ profile.title }} · {{ profile.status }}</option>{% endfor %}
+          </select>
+        </p>
+        <button type="submit">Attach suite</button>
+      </form>
+    </main>
+  </body>
+</html>
